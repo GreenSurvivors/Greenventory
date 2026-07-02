@@ -168,8 +168,9 @@ public final class SyncInv extends JavaPlugin {
             playerDataFolder = getServer().getWorlds().getFirst().getWorldPath().resolve("playerdata");
         } else {
             try {
-                playerDataFolder = getServer().getLevelDirectory().resolve("players/data");
-            } catch (NoSuchMethodError e) {
+                Method getLevelDirectory = getServer().getClass().getMethod("getLevelDirectory");
+                playerDataFolder = ((Path) getLevelDirectory.invoke(getServer())).resolve("players/data");
+            } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException e) {
                 throw new UnsupportedOperationException("Server with version " + getServer().getBukkitVersion() + " is not supported! (Can't get the player data folder)", e);
             }
         }
