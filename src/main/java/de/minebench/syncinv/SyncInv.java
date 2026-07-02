@@ -34,7 +34,6 @@ import org.bukkit.scheduler.BukkitTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.io.File;
 import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -42,9 +41,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -158,7 +157,7 @@ public final class SyncInv extends JavaPlugin {
     private Field fieldMapColor;
     private Field fieldMapWorldId;
 
-    private File playerDataFolder;
+    private Path playerDataFolder;
 
     @Override
     public void onEnable() {
@@ -166,16 +165,15 @@ public final class SyncInv extends JavaPlugin {
         loadConfig();
 
         if (getServer().getMinecraftVersion().startsWith("1.")) {
-            playerDataFolder = new File(getServer().getWorlds().get(0).getWorldFolder(), "playerdata");
+            playerDataFolder = getServer().getWorlds().getFirst().getWorldPath().resolve("playerdata");
         } else {
             try {
-                Method getLevelDirectory = getServer().getClass().getMethod("getLevelDirectory");
-                playerDataFolder = ((Path) getLevelDirectory.invoke(getServer())).resolve("players/data").toFile();
-            } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException e) {
+                playerDataFolder = getServer().getLevelDirectory().resolve("players/data");
+            } catch (NoSuchMethodError e) {
                 throw new UnsupportedOperationException("Server with version " + getServer().getBukkitVersion() + " is not supported! (Can't get the player data folder)", e);
             }
         }
-        logDebug("Player data folder is at " + playerDataFolder.getPath());
+        logDebug("Player data folder is at " + playerDataFolder);
 
         MethodHandle tempUUIDGetterHandle = null;
         try {
@@ -509,10 +507,10 @@ public final class SyncInv extends JavaPlugin {
             }
         }
         // Check if lastseen file exists, if so use it
-        File lastSeen = getPlayerLastSeenFile(playerId);
-        if (lastSeen.exists()) {
+        Path lastSeen = getPlayerLastSeenPath(playerId);
+        if (Files.isReadable(lastSeen)) {
             try {
-                String lastSeenString = Files.readString(lastSeen.toPath());
+                String lastSeenString = Files.readString(lastSeen);
                 logDebug("Lastseen file existed for " + playerId + "! (" + lastSeenString + ")");
                 return Long.parseLong(lastSeenString);
             } catch (IOException e) {
@@ -520,8 +518,13 @@ public final class SyncInv extends JavaPlugin {
                 return 0;
             }
         }
-        File playerDat = getPlayerDataFile(playerId);
-        return playerDat.lastModified();
+        try {
+            Path playerDat = getPlayerDataPath(playerId);
+            return Files.getLastModifiedTime(playerDat).toMillis();
+        } catch (IOException e) {
+            getLogger().log(Level.SEVERE, "Error while reading last seen from player data modification timestamp for " + playerId + "!", e);
+            return 0;
+        }
     }
 
     /**
@@ -532,24 +535,28 @@ public final class SyncInv extends JavaPlugin {
      * @return          true if the time was successfully set
      */
     public boolean setLastSeen(UUID playerId, long timeStamp) {
-        File playerDat = getPlayerDataFile(playerId);
-        if (playerDat.exists()) {
-            File lastSeen = getPlayerLastSeenFile(playerId);
-            if (playerDat.setLastModified(timeStamp)) {
-                if (playerDat.lastModified() == timeStamp) {
+        Path playerDat = getPlayerDataPath(playerId);
+        if (Files.isReadable(playerDat)) {
+            Path lastSeen = getPlayerLastSeenPath(playerId);
+
+            try {
+                Files.setLastModifiedTime(playerDat, FileTime.fromMillis(timeStamp));
+                if (Files.getLastModifiedTime(playerDat).toMillis() == timeStamp) {
                     // Delete old last seen file if it existed
-                    if (!lastSeen.exists() || lastSeen.delete()) {
+                    try {
+                        Files.deleteIfExists(lastSeen);
                         return true;
+                    } catch (IOException inner) {
+                        getLogger().log(Level.WARNING, "Unable to remove old last seen file for " + playerId + "?", inner);
                     }
-                    logDebug("Unable to remove old last seen file for " + playerId + "?");
                 }
                 logDebug("Set last seen of " + playerId + " to " + timeStamp + " but it didn't work? Using workaround...");
-            } else {
-                logDebug("Unable to set last seen of " + playerId + " to " + timeStamp + "! Using workaround...");
+            } catch (IOException outer) {
+                getLogger().log(Level.WARNING, "Unable to set last seen of " + playerId + " to " + timeStamp + "! Using workaround...", outer);
             }
             // Workaround for systems that don't allow modifying the dat directly
             try {
-                Files.write(lastSeen.toPath(), String.valueOf(timeStamp).getBytes(StandardCharsets.UTF_8));
+                Files.writeString(lastSeen, String.valueOf(timeStamp));
                 return true;
             } catch (IOException e) {
                 getLogger().log(Level.SEVERE, "Unable to store lastseen file for " + playerId, e);
@@ -612,9 +619,13 @@ public final class SyncInv extends JavaPlugin {
 
         runSync(() -> {
             Player player = getServer().getPlayer(data.playerId());
-            File playerDat = getPlayerDataFile(data.playerId());
+            Path playerDat = getPlayerDataPath(data.playerId());
             // Store original player file modification date to compare after save to catch error while saving as that's not thrown
-            long lastModification = playerDat.lastModified();
+            FileTime lastModification = null;
+            try {
+                lastModification = Files.getLastModifiedTime(playerDat);
+            } catch (IOException ignored) { // may happen if no player data file is present. For now just ignore it
+            }
             boolean createdNewFile = false;
             if ((player == null || !player.isOnline()) && getMessenger().hasQuery(data.playerId())) {
                 long localLastSeen = getLastSeen(data.playerId(), true);
@@ -655,7 +666,11 @@ public final class SyncInv extends JavaPlugin {
                 logDebug("Could not apply data for player " + data.playerId() + " as he isn't online and "
                         + (getOpenInv() == null ? "this server doesn't have OpenInv installed!" : "never was online on this server before!"));
                 if (createdNewFile) {
-                    playerDat.delete();
+                    try {
+                        Files.deleteIfExists(playerDat);
+                    } catch (IOException e) {
+                        getLogger().log(Level.WARNING, "Couldn't delete temporary player data file!", e);
+                    }
                 }
                 return;
             }
@@ -896,25 +911,36 @@ public final class SyncInv extends JavaPlugin {
                     player.saveData();
 
                     // Check for temporary file
-                    if (new File(playerDataFolder, data.playerId() + "-.dat").exists()) {
+                    if (Files.exists(playerDataFolder.resolve(data.playerId() + "-.dat"))) {
                         throw new RuntimeException("Error while trying to save new player data file after creating temp file!");
                     }
 
 
                     // If the file was not modified while saving then an error occurred which didn't throw an uncaught exception
-                    if (playerDat.lastModified() == lastModification) {
+                    if (Files.getLastModifiedTime(playerDat).equals(lastModification)) {
                         throw new RuntimeException("Internal error while trying to save new player data file!");
                     }
                 }
                 setLastSeen(data.playerId(), data.lastSeen());
             } catch (Exception e) {
                 getLogger().log(Level.SEVERE, "Error while applying player data of " + player.getName() + "!", e);
-                if (playerDat.exists()) {
+                if (Files.exists(playerDat)) {
                     if (createdNewFile) {
-                        playerDat.delete();
-                    } else if (playerDat.lastModified() >= data.lastSeen()) {
-                        // Failed to apply data, make sure our locally stored data is older than the newest
-                        setLastSeen(data.playerId(), data.lastSeen() - 1);
+                        try {
+                            Files.delete(playerDat);
+                        } catch (IOException ex) {
+                            getLogger().log(Level.WARNING, "Couldn't delete temporary player data file!", e);
+                        }
+                    } else {
+                        try {
+                            if (Files.getLastModifiedTime(playerDat).toMillis() >= data.lastSeen()) {
+                                // Failed to apply data, make sure our locally stored data is older than the newest
+                                setLastSeen(data.playerId(), data.lastSeen() - 1);
+                            }
+                        } catch (IOException ex) {
+                            getLogger().log(Level.WARNING, "Couldn't check if applying had any effect on last seen time. Rolling back to be sure!", e);
+                            setLastSeen(data.playerId(), data.lastSeen() - 1);
+                        }
                     }
                 }
             } finally {
@@ -989,23 +1015,23 @@ public final class SyncInv extends JavaPlugin {
         playerDataCache.invalidate(player.getUniqueId());
     }
 
-    private File getPlayerDataFile(UUID playerId) {
-        return new File(playerDataFolder, playerId + ".dat");
+    private Path getPlayerDataPath(UUID playerId) {
+        return playerDataFolder.resolve(playerId + ".dat");
     }
 
-    private File getPlayerLastSeenFile(UUID playerId) {
-        return new File(playerDataFolder, playerId + ".lastseen");
+    private Path getPlayerLastSeenPath(UUID playerId) {
+        return playerDataFolder.resolve(playerId + ".lastseen");
     }
 
     private boolean createNewEmptyData(UUID playerId) {
-        File playerDat = getPlayerDataFile(playerId);
-        if (playerDat.exists()) {
+        Path playerDat = getPlayerDataPath(playerId);
+        if (Files.exists(playerDat)) {
             return false;
         }
 
         try {
-            playerDat.getParentFile().mkdirs();
-            Files.copy(getResource("empty.dat"), playerDat.toPath());
+            Files.createDirectories(playerDat.getParent());
+            Files.copy(getResource("empty.dat"), playerDat);
             return true;
         } catch (IOException e) {
             logDebug("Error while trying to create file for unknown player " + playerId + ": " + e.getMessage());
