@@ -204,8 +204,8 @@ public final class SyncInv extends JavaPlugin {
             });
         } catch (NoSuchMethodException e) {
             try {
-                Class nameAndIdClass = Class.forName("net.minecraft.server.players.NameAndId");
-                Constructor nameAndIdConstructor = nameAndIdClass.getConstructor(GameProfile.class);
+                Class<?> nameAndIdClass = Class.forName("net.minecraft.server.players.NameAndId");
+                Constructor<?> nameAndIdConstructor = nameAndIdClass.getConstructor(GameProfile.class);
                 Method methodGetOfflinePlayer = getServer().getClass().getMethod("getOfflinePlayer", nameAndIdClass);
                 getOfflinePlayer = (gameProfile -> {
                     try {
@@ -916,14 +916,13 @@ public final class SyncInv extends JavaPlugin {
                         throw new RuntimeException("Error while trying to save new player data file after creating temp file!");
                     }
 
-
                     // If the file was not modified while saving then an error occurred which didn't throw an uncaught exception
                     if (Files.getLastModifiedTime(playerDat).equals(lastModification)) {
                         throw new RuntimeException("Internal error while trying to save new player data file!");
                     }
                 }
                 setLastSeen(data.playerId(), data.lastSeen());
-            } catch (Exception e) {
+            } catch (final @NotNull Exception e) {
                 getLogger().log(Level.SEVERE, "Error while applying player data of " + player.getName() + "!", e);
                 if (Files.exists(playerDat)) {
                     if (createdNewFile) {
